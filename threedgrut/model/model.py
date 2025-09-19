@@ -668,55 +668,124 @@ class MixtureOfGaussians(torch.nn.Module, ExportableModel):
         exporter.export(self, Path(mogt_path))
 
     @torch.no_grad()
-    def init_from_ply(self, mogt_path:str, init_model=True):
-        plydata = PlyData.read(mogt_path)
+    def init_from_ply(self, mogt_path: str, init_model: bool = True):
+        """
+        Robust PLY loader for Gaussian splats with SH features.
+        - Accepts any number of f_rest_* columns (any SH order L_file)
+        - Truncates down to model capacity (L_model = self.max_n_features)
+        or zero-pads up as needed — without mutating PLY dtype.
+        """
+        try:
+            plydata = PlyData.read(mogt_path)
+            elem = plydata.elements[0]
+            logger.info(f"Read data: {mogt_path}")
 
-        mogt_pos = np.stack((np.asarray(plydata.elements[0]["x"]),
-                        np.asarray(plydata.elements[0]["y"]),
-                        np.asarray(plydata.elements[0]["z"])),  axis=1)
-        mogt_densities = np.asarray(plydata.elements[0]["opacity"])[..., np.newaxis]
+            # --------- Position & density ----------
+            x = np.asarray(elem["x"], dtype=np.float32)
+            y = np.asarray(elem["y"], dtype=np.float32)
+            z = np.asarray(elem["z"], dtype=np.float32)
+            mogt_pos = np.stack((x, y, z), axis=1)
+            mogt_densities = np.asarray(elem["opacity"], dtype=np.float32)[..., np.newaxis]
+            num_gaussians = mogt_pos.shape[0]
 
-        num_gaussians = mogt_pos.shape[0]
-        mogt_albedo = np.zeros((num_gaussians, 3))
-        mogt_albedo[:, 0] = np.asarray(plydata.elements[0]["f_dc_0"])
-        mogt_albedo[:, 1] = np.asarray(plydata.elements[0]["f_dc_1"])
-        mogt_albedo[:, 2] = np.asarray(plydata.elements[0]["f_dc_2"])
+            # --------- Albedo (DC) ----------
+            # Expect 3 DC coeffs f_dc_0..2
+            dc_names = [f"f_dc_{i}" for i in range(3)]
+            for n in dc_names:
+                if n not in elem.data.dtype.names:
+                    raise KeyError(f"Missing required DC field '{n}' in PLY.")
+            mogt_albedo = np.zeros((num_gaussians, 3), dtype=np.float32)
+            for i, n in enumerate(dc_names):
+                mogt_albedo[:, i] = np.asarray(elem[n], dtype=np.float32)
 
-        extra_f_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("f_rest_")]
-        extra_f_names = sorted(extra_f_names, key = lambda x: int(x.split('_')[-1]))
-        num_speculars = (self.max_n_features + 1) ** 2 - 1
-        assert len(extra_f_names)==3*num_speculars
-        mogt_specular = np.zeros((num_gaussians, len(extra_f_names)))
-        for idx, attr_name in enumerate(extra_f_names):
-            mogt_specular[:, idx] = np.asarray(plydata.elements[0][attr_name])
-        mogt_specular = mogt_specular.reshape((num_gaussians,3,num_speculars))
-        mogt_specular = mogt_specular.transpose(0, 2, 1).reshape((num_gaussians,num_speculars*3))
+            # --------- f_rest_* (view-dependent SH) ----------
+            extra_f_names = [p.name for p in elem.properties if p.name.startswith("f_rest_")]
+            extra_f_names = sorted(extra_f_names, key=lambda x: int(x.split('_')[-1]))
 
-        scale_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("scale_")]
-        scale_names = sorted(scale_names, key = lambda x: int(x.split('_')[-1]))
-        mogt_scales = np.zeros((num_gaussians, len(scale_names)))
-        for idx, attr_name in enumerate(scale_names):
-            mogt_scales[:, idx] = np.asarray(plydata.elements[0][attr_name])
+            logger.info(f"Total f_rest_* columns in PLY (all channels): {len(extra_f_names)}")
+            if len(extra_f_names) == 0:
+                logger.warning("No f_rest_* columns found. Specular features will be zeros.")
 
-        rot_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("rot")]
-        rot_names = sorted(rot_names, key = lambda x: int(x.split('_')[-1]))
-        mogt_rotation = np.zeros((num_gaussians, len(rot_names)))
-        for idx, attr_name in enumerate(rot_names):
-            mogt_rotation[:, idx] = np.asarray(plydata.elements[0][attr_name])
+            if len(extra_f_names) % 3 != 0:
+                raise ValueError(
+                    f"f_rest_* count {len(extra_f_names)} is not a multiple of 3 (RGB)."
+                )
 
-        self.positions = torch.nn.Parameter(torch.tensor(mogt_pos, dtype=self.positions.dtype,device=self.device))
-        self.features_albedo = torch.nn.Parameter(torch.tensor(mogt_albedo, dtype=self.features_albedo.dtype,device=self.device))
-        self.features_specular = torch.nn.Parameter(torch.tensor(mogt_specular,dtype=self.features_specular.dtype,device=self.device))
-        self.density = torch.nn.Parameter(torch.tensor(mogt_densities,dtype=self.density.dtype,device=self.device))
-        self.scale = torch.nn.Parameter(torch.tensor(mogt_scales,dtype=self.scale.dtype,device=self.device))
-        self.rotation = torch.nn.Parameter(torch.tensor(mogt_rotation,dtype=self.rotation.dtype,device=self.device))
+            # Model expects per-channel: (L_model+1)^2 - 1
+            L_model = int(self.max_n_features)
+            num_speculars_model = (L_model + 1) ** 2 - 1
+            total_cols_model = 3 * num_speculars_model
 
-        self.n_active_features = self.max_n_features
+            # File provides per-channel:
+            num_speculars_file = len(extra_f_names) // 3
+            # Infer file L (best-effort; only correct if it's a full SH set)
+            L_file = int(round((num_speculars_file + 1) ** 0.5)) - 1
+            logger.info(
+                f"Per-channel f_rest_ in PLY: {num_speculars_file} (inferred L={L_file}); "
+                f"Model expects: {num_speculars_model} (L={L_model})."
+            )
 
-        if init_model:
-            self.set_optimizable_parameters()
-            self.setup_optimizer()
-            self.validate_fields()
+            # Build dense (num_gaussians, total_cols_model) and copy what exists
+            mogt_specular_dense = np.zeros((num_gaussians, total_cols_model), dtype=np.float32)
+            n_copy = min(len(extra_f_names), total_cols_model)
+            if n_copy > 0:
+                for i in range(n_copy):
+                    mogt_specular_dense[:, i] = np.asarray(elem[extra_f_names[i]], dtype=np.float32)
+            if len(extra_f_names) > total_cols_model:
+                logger.warning(
+                    f"PLY has higher SH order/features ({num_speculars_file}/ch). "
+                    f"Truncating to model capacity ({num_speculars_model}/ch)."
+                )
+            elif len(extra_f_names) < total_cols_model:
+                missing = total_cols_model - len(extra_f_names)
+                if missing > 0:
+                    logger.warning(
+                        f"PLY has lower SH order/features ({num_speculars_file}/ch). "
+                        f"Zero-padding {missing} coefficients to match model."
+                    )
+
+            # Reshape to (N, 3, H), transpose to (N, H, 3), then flatten to (N, H*3)
+            mogt_specular = mogt_specular_dense.reshape((num_gaussians, 3, num_speculars_model))
+            mogt_specular = mogt_specular.transpose(0, 2, 1).reshape((num_gaussians, num_speculars_model * 3))
+
+            # --------- Scales ----------
+            scale_names = sorted([p.name for p in elem.properties if p.name.startswith("scale_")],
+                                key=lambda x: int(x.split('_')[-1]))
+            if len(scale_names) == 0:
+                raise KeyError("No scale_* fields found in PLY.")
+            mogt_scales = np.zeros((num_gaussians, len(scale_names)), dtype=np.float32)
+            for idx, n in enumerate(scale_names):
+                mogt_scales[:, idx] = np.asarray(elem[n], dtype=np.float32)
+
+            # --------- Rotation ----------
+            rot_names = sorted([p.name for p in elem.properties if p.name.startswith("rot")],
+                            key=lambda x: int(x.split('_')[-1]))
+            if len(rot_names) == 0:
+                raise KeyError("No rot_* fields found in PLY.")
+            mogt_rotation = np.zeros((num_gaussians, len(rot_names)), dtype=np.float32)
+            for idx, n in enumerate(rot_names):
+                mogt_rotation[:, idx] = np.asarray(elem[n], dtype=np.float32)
+
+            # --------- Torch params ----------
+            self.positions        = torch.nn.Parameter(torch.tensor(mogt_pos,           dtype=self.positions.dtype,        device=self.device))
+            self.features_albedo  = torch.nn.Parameter(torch.tensor(mogt_albedo,        dtype=self.features_albedo.dtype,  device=self.device))
+            self.features_specular= torch.nn.Parameter(torch.tensor(mogt_specular,      dtype=self.features_specular.dtype,device=self.device))
+            self.density          = torch.nn.Parameter(torch.tensor(mogt_densities,     dtype=self.density.dtype,          device=self.device))
+            self.scale            = torch.nn.Parameter(torch.tensor(mogt_scales,        dtype=self.scale.dtype,            device=self.device))
+            self.rotation         = torch.nn.Parameter(torch.tensor(mogt_rotation,      dtype=self.rotation.dtype,         device=self.device))
+
+            logger.info("Torch tensors created.")
+
+            # --------- Bookkeeping / optimizer ----------
+            self.n_active_features = L_model
+            if init_model:
+                self.set_optimizable_parameters()
+                self.setup_optimizer()
+                self.validate_fields()
+
+        except Exception as e:
+            logger.exception(f"Error processing PLY file: {e}")
+            raise
 
     def copy_fields(self, other, deepcopy=False):
         """ Copies fields from other onto self """

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <limits>
+#include <type_traits>
 
 #define MAX_INT32 0x7FFFFFFF
 
@@ -86,9 +87,23 @@ inline __host__ __device__ float2 make_float2(T x) {
     return make_float2(x.x, x.y);
 }
 
+// For vector-like T that has .x/.y/.z:
 template <typename T>
-inline __host__ __device__ float3 make_float3(T x) {
-    return make_float3(x.x, x.y, x.z);
+__host__ __device__ inline
+std::enable_if_t<!std::is_arithmetic<T>::value, float3>
+make_float3(const T& v) {
+    return ::make_float3(static_cast<float>(v.x),
+                         static_cast<float>(v.y),
+                         static_cast<float>(v.z));
+}
+
+// For arithmetic scalars (int, float, double...) -> broadcast:
+template <typename T>
+__host__ __device__ inline
+std::enable_if_t<std::is_arithmetic<T>::value, float3>
+make_float3(T v) {
+    float f = static_cast<float>(v);
+    return ::make_float3(f, f, f);
 }
 
 // ===============================================================
@@ -155,9 +170,9 @@ inline __host__ __device__ float4 homogenize(const float4& p) {
 
 // ===============================================================
 // Return the dot product of two float3s
-inline __host__ __device__ float dot(const float3& a, const float3& b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
+//inline __host__ __device__ float dot(const float3& a, const float3& b) {
+//    return a.x * b.x + a.y * b.y + a.z * b.z;
+//}
 
 // ===============================================================
 // Return the elementwise product of two float3s
@@ -167,9 +182,9 @@ inline __host__ __device__ float3 hadamard_product(const float3& a, const float3
 
 // ===============================================================
 // Return the cross product of two float3s
-inline __host__ __device__ float3 cross(const float3& a, const float3& b) {
-    return make_float3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
-}
+//inline __host__ __device__ float3 cross(const float3& a, const float3& b) {
+//   return make_float3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+//}
 
 // ===============================================================
 // Return the dot product of two float2s

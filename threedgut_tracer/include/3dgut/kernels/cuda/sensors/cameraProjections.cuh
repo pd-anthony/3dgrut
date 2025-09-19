@@ -17,6 +17,12 @@
 
 #include <3dgut/sensors/sensors.h>
 
+#include <cfloat>
+
+#ifndef __FLT_EPSILON__
+#define __FLT_EPSILON__ FLT_EPSILON
+#endif
+
 namespace threedgut {
 
 template <int N>

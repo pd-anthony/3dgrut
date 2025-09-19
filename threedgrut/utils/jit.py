@@ -102,7 +102,7 @@ def load(
     # Include paths.
     include_paths = [
         # NOTE: ad-hoc fix for CUDA 12.8.1
-        os.path.join(CUDA_HOME, "targets", "x86_64-linux", "include"),
+        os.path.join(CUDA_HOME,'include'),
     ]
     if extra_include_paths is not None:
         include_paths += extra_include_paths
